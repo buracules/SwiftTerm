@@ -2565,7 +2565,8 @@ extension TerminalView {
 #endif
         onMain { [weak self] in
             guard let self else { return }
-            self.setNativeBackgroundColorFromTerminal(nativeColor)
+            self.setNativeBackgroundColorFromTerminal(
+                self.currentTerminalColor(\.backgroundColor) ?? nativeColor)
             self.colorsChangedOnMain()
         }
     }
@@ -2574,9 +2575,27 @@ extension TerminalView {
         let nativeColor = TTColor.make(color: color)
         onMain { [weak self] in
             guard let self else { return }
-            self.setNativeForegroundColorFromTerminal(nativeColor)
+            self.setNativeForegroundColorFromTerminal(
+                self.currentTerminalColor(\.foregroundColor) ?? nativeColor)
             self.colorsChangedOnMain()
         }
+    }
+
+    /// The terminal's color as it is when a color callback reaches the main
+    /// thread, rather than as it was when the callback was queued.
+    ///
+    /// A native setter changes the terminal's color at once and only queues
+    /// the callback, so a callback queued earlier, such as the default colors
+    /// set while the view is created, would otherwise land after it and put
+    /// the older color back into the native color and the cached colors that
+    /// OSC 10 and 11 answer with, until the setter's own callback lands.
+    /// Main-thread work queued in between, such as another view's output,
+    /// leaves that window open, and a program asking then hears the old color.
+    func currentTerminalColor(_ color: KeyPath<Terminal, Color>) -> TTColor? {
+        // May run for a callback fired during Terminal.init, before the
+        // constructing thread finished assigning `terminal`.
+        guard terminal != nil else { return nil }
+        return withTerminal { TTColor.make(color: $0[keyPath: color]) }
     }
     
     /// Sets the color for the cursor block, and the text when it is under that cursor in block mode
