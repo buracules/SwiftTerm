@@ -14,6 +14,8 @@ import CoreGraphics
 private struct FramePreparationRequest: Sendable {
     let viewState: FrameViewState
     let pendingSize: FrameTerminalSize?
+    /// The mailbox's `sizeGeneration` as `pendingSize` was taken.
+    let sizeGeneration: UInt64
     let notifyAccessibility: Bool
 #if os(macOS)
     let updateScroller: Bool
@@ -29,6 +31,7 @@ final class TerminalRenderMailbox: Sendable {
     private struct State {
         var latestViewState: FrameViewState?
         var pendingSize: FrameTerminalSize?
+        var sizeGeneration: UInt64 = 0
         var suppressAccessibility = false
         var blinkRows: [Int] = []
 #if os(macOS)
@@ -46,6 +49,24 @@ final class TerminalRenderMailbox: Sendable {
         state.withLock {
             $0.pendingSize = FrameTerminalSize(cols: cols, rows: rows)
         }
+    }
+
+    /// The terminal has a newer size than any that is queued, or that a frame
+    /// has taken and not applied yet: neither is applied any more.
+    ///
+    /// Called with the terminal lock held, as `isCurrent` is, so a frame applies
+    /// its size either before the newer one or not at all. Nothing takes the
+    /// terminal lock while it holds this one.
+    func dropQueuedSize () {
+        state.withLock {
+            $0.pendingSize = nil
+            $0.sizeGeneration &+= 1
+        }
+    }
+
+    /// Whether no newer size was set since a frame took `generation`.
+    fileprivate func isCurrent (_ generation: UInt64) -> Bool {
+        state.withLock { $0.sizeGeneration == generation }
     }
 
     func setAccessibilityNotification (_ shouldNotify: Bool) {
@@ -77,12 +98,14 @@ final class TerminalRenderMailbox: Sendable {
             let request = FramePreparationRequest(
                 viewState: viewState,
                 pendingSize: state.pendingSize,
+                sizeGeneration: state.sizeGeneration,
                 notifyAccessibility: !state.suppressAccessibility,
                 updateScroller: state.updateScroller)
 #else
             let request = FramePreparationRequest(
                 viewState: viewState,
                 pendingSize: state.pendingSize,
+                sizeGeneration: state.sizeGeneration,
                 notifyAccessibility: !state.suppressAccessibility)
 #endif
             state.pendingSize = nil
@@ -524,7 +547,7 @@ final class TerminalRenderOwner: Sendable {
 
         var update: TerminalView.PreparedFrame? = terminal.terminalLock.withLock {
             let resizedTo = applyPendingSize(
-                request.pendingSize,
+                mailbox.isCurrent(request.sizeGeneration) ? request.pendingSize : nil,
                 cellPixelWidth: request.viewState.cellPixelWidth,
                 cellPixelHeight: request.viewState.cellPixelHeight,
                 terminal: terminal,

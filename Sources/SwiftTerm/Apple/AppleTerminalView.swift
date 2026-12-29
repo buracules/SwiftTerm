@@ -1937,6 +1937,10 @@ extension TerminalView {
         
         var didResize = false
         withTerminal { terminal in
+            // A size queued before this one would be applied over it by the
+            // next frame: a view moved to a display of another scale queues
+            // one, and a host that then sizes the view got the old grid back.
+            renderOwner.mailbox.dropQueuedSize()
             if newCols != terminal.cols || newRows != terminal.rows {
                 selection.active = false
                 terminal.resize(
@@ -4685,6 +4689,7 @@ extension TerminalView {
     {
         let cellPixels = currentCellPixelSize()
         withTerminal { terminal in
+            renderOwner.mailbox.dropQueuedSize()
             terminal.resize(
                 cols: cols,
                 rows: rows,

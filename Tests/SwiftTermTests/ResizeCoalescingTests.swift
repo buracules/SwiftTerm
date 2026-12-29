@@ -177,6 +177,31 @@ struct ResizeCoalescingTests {
         #expect(delegate.sizes.first?.cols == actual.0)
     }
 
+    /// A size queued before an immediate resize is older than it: the next frame
+    /// leaves the terminal as it is.
+    @Test func anImmediateResizeDropsTheQueuedOne() async {
+        let delegate = SizeRecordingDelegate()
+        let (view, source, _) = makeView(delegate: delegate)
+        await drainMainQueue()
+
+        view.queueSizeChange(newSize: CGSize(width: 400, height: 200))
+        view.processSizeChange(newSize: CGSize(width: 800, height: 600))
+        let right = view.withTerminal { ($0.cols, $0.rows) }
+        delegate.sizes.removeAll()
+        source.tick()
+        await drainMainQueue()
+
+        #expect(view.withTerminal { ($0.cols, $0.rows) } == right)
+        #expect(delegate.sizes.isEmpty)
+
+        // One queued after it still counts.
+        view.queueSizeChange(newSize: CGSize(width: 400, height: 200))
+        source.tick()
+        await drainMainQueue()
+        #expect(view.withTerminal { ($0.cols, $0.rows) } != right)
+        #expect(delegate.sizes.count == 1)
+    }
+
     @Test func repeatingTheSameSizeReportsOnce() async {
         let delegate = SizeRecordingDelegate()
         let (view, source, clock) = makeView(delegate: delegate)
