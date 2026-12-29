@@ -40,6 +40,29 @@ final class LocalProcessLifecycleTests: XCTestCase {
         XCTAssertEqual(failures.withLock { $0 }, [.writeChannelFailed(EMFILE)])
     }
 
+#if os(macOS)
+    /// Read long after macOS drops what an ended program wrote (0.6 s), as when a
+    /// busy machine keeps the reading threads from a core.
+    func testAProgramsLastWordsWaitToBeReadWhileItsTerminalIsHeld() throws {
+        var size = winsize()
+        let child = try XCTUnwrap(
+            PseudoTerminalHelpers.forkHolding(
+                andExec: "/bin/echo", args: ["echo", "HELD"], env: [],
+                desiredWindowSize: &size))
+        XCTAssertGreaterThanOrEqual(child.heldFd, 0)
+        Thread.sleep(forTimeInterval: 1.5)
+        // The held side keeps an empty terminal open too, where a read would wait.
+        _ = fcntl(child.masterFd, F_SETFL, O_NONBLOCK)
+        var bytes = [UInt8](repeating: 0, count: 256)
+        let count = read(child.masterFd, &bytes, bytes.count)
+        XCTAssertTrue(String(decoding: bytes.prefix(max(count, 0)), as: UTF8.self).contains("HELD"))
+        close(child.heldFd)
+        close(child.masterFd)
+        var status: Int32 = 0
+        waitpid(child.pid, &status, 0)
+    }
+#endif
+
     func testHeadlessLaunchFailureDoesNotInvokeOnEnd() {
         let queue = DispatchQueue(label: "SwiftTerm.headless-launch-failure")
         let failed = expectation(description: "headless failure reported")

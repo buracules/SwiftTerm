@@ -60,6 +60,25 @@ public class PseudoTerminalHelpers {
      */
     public static func fork (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
     {
+        guard let child = forkHolding(
+            andExec: andExec, args: args, env: env, currentDirectory: currentDirectory,
+            desiredWindowSize: &desiredWindowSize) else { return nil }
+        if child.heldFd >= 0 {
+            close(child.heldFd)
+        }
+        return (child.pid, child.masterFd)
+    }
+
+    /// `fork`, with the program's side of the pseudo-terminal also open in this
+    /// process as `heldFd`, which the caller closes; -1 when it cannot be opened,
+    /// and on systems that need none.
+    ///
+    /// Once the last program on a terminal has ended, macOS keeps what it wrote
+    /// for about 0.6 s, and drops it at once when that side is opened again. So a
+    /// side that keeps a program's last words is open before the program starts:
+    /// the child waits for it before it runs `andExec`.
+    static func forkHolding (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32, heldFd: Int32)?
+    {
         guard let cArgs = allocateCStringArray(args) else {
             return nil
         }
@@ -108,12 +127,35 @@ public class PseudoTerminalHelpers {
         var emptyMask = sigset_t()
         sigemptyset(&emptyMask)
         var master: Int32 = 0
+#if os(macOS)
+        // The child reads one byte from `gate.0` before it goes on, or its end.
+        var gate: (Int32, Int32) = (-1, -1)
+        let gateResult = withUnsafeMutablePointer(to: &gate) {
+            $0.withMemoryRebound(to: Int32.self, capacity: 2) { pipe($0) }
+        }
+        guard gateResult == 0 else { return nil }
+        _ = fcntl(gate.0, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(gate.1, F_SETFD, FD_CLOEXEC)
+#endif
 
         let pid = forkpty(&master, nil, nil, &desiredWindowSize)
         if pid < 0 {
+#if os(macOS)
+            let failure = errno
+            close(gate.0)
+            close(gate.1)
+            errno = failure
+#endif
             return nil
         }
         if pid == 0 {
+#if os(macOS)
+            // Its own copy would keep the pipe open past this process's end.
+            close(gate.1)
+            var byte: UInt8 = 0
+            while read(gate.0, &byte, 1) < 0 && errno == EINTR {}
+            close(gate.0)
+#endif
             // Signal ignores and the calling thread's mask survive exec.
             // A server can ignore SIGINT for a DispatchSource or block it on
             // a worker thread. Do not pass that policy to terminal programs.
@@ -137,8 +179,27 @@ public class PseudoTerminalHelpers {
             _ = execve(cExecutable, cArgs.base, cEnv.base)
             _exit(127)
         }
-        return (pid, master)
+#if os(macOS)
+        let held = openProgramSide(of: master)
+        var byte: UInt8 = 1
+        while write(gate.1, &byte, 1) < 0 && errno == EINTR {}
+        close(gate.1)
+        close(gate.0)
+        return (pid, master, held)
+#else
+        return (pid, master, -1)
+#endif
     }
+
+#if os(macOS)
+    /// Opens the program's side of the pseudo-terminal `master`, -1 on failure.
+    private static func openProgramSide(of master: Int32) -> Int32 {
+        var name = [CChar](repeating: 0, count: 128)
+        // `ptsname` answers every thread from one buffer.
+        guard ptsname_r(master, &name, name.count) == 0 else { return -1 }
+        return open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)
+    }
+#endif
     
     /**
      * Sets the window size of the underlying pseudo terminal.

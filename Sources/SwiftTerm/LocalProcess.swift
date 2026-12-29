@@ -109,6 +109,9 @@ private struct LocalProcessSessionState {
     var generation: UInt64 = 0
     var phase: LocalProcessPhase = .idle
     var childfd: Int32 = -1
+    /// The child's side of its terminal, open here until its output is drained
+    /// (`PseudoTerminalHelpers.forkHolding`); -1 without.
+    var heldfd: Int32 = -1
     var shellPid: pid_t = 0
     var terminateRequestedDuringStart = false
     var reaper: LocalProcessChildReaper?
@@ -384,6 +387,12 @@ public class LocalProcess {
     }
 
     deinit {
+        // Nobody reads what the child still writes: a side held open would keep
+        // it from exiting until somebody did.
+        Self.closeHeld(session.withLock { state in
+            defer { state.heldfd = -1 }
+            return state.heldfd
+        })
 #if os(macOS)
         let resources = session.withLock { state -> (
             pipeline: TerminalIOPipeline?,
@@ -457,6 +466,12 @@ public class LocalProcess {
 
     /// Starts a dedicated waiter so a blocking waitpid does not occupy a
     /// shared libdispatch worker.
+    private static func closeHeld(_ descriptor: Int32) {
+        if descriptor >= 0 {
+            close(descriptor)
+        }
+    }
+
     private static func startChildWaiter(_ body: @escaping @Sendable () -> Void) {
         let thread = Thread(block: body)
         thread.name = "swiftterm-child-reaper"
@@ -491,19 +506,23 @@ public class LocalProcess {
 
         let teardown = session.withLock { state -> (
             accepted: Bool,
-            writeChannel: DispatchIO?
+            writeChannel: DispatchIO?,
+            heldfd: Int32
         ) in
             guard state.generation == generation, state.phase == .exited else {
-                return (false, nil)
+                return (false, nil, -1)
             }
+            let heldfd = state.heldfd
+            state.heldfd = -1
             state.pipeline = nil
             state.reaper = nil
             let writeChannel = state.writeChannel
             state.writeChannel = nil
             state.phase = .windingDown
-            return (true, writeChannel)
+            return (true, writeChannel, heldfd)
         }
         guard teardown.accepted else { return }
+        Self.closeHeld(teardown.heldfd)
         teardown.writeChannel?.close(flags: .stop)
 
         let lifecycleReference = lifecycleReference
@@ -602,7 +621,7 @@ public class LocalProcess {
             env = environment!
         }
 
-        guard let (shellPid, childfd) = PseudoTerminalHelpers.fork(
+        guard let (shellPid, childfd, heldfd) = PseudoTerminalHelpers.forkHolding(
             andExec: executable,
             args: shellArgs,
             env: env,
@@ -617,6 +636,7 @@ public class LocalProcess {
         let writeFd = duplicateDescriptor(childfd)
         guard writeFd >= 0 else {
             let failure = errno
+            Self.closeHeld(heldfd)
             close(childfd)
             let reaper = LocalProcessChildReaper(pid: shellPid)
             reaper.signal(SIGKILL)
@@ -642,6 +662,7 @@ public class LocalProcess {
             state.phase = terminateRequested ? .terminating : .running
             state.shellPid = shellPid
             state.childfd = childfd
+            state.heldfd = heldfd
             state.writeChannel = writeChannel
             let reaper = LocalProcessChildReaper(pid: shellPid)
             state.reaper = reaper
